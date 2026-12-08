@@ -5,13 +5,31 @@ kullanıcı adı (editor) ve şifresi ile (Cookie Nonce / XML-RPC / Basic Auth) 
 """
 
 import base64
+import html
 import os
 import re
+import urllib.parse
 import xmlrpc.client
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import requests
+
+
+DEFAULT_INDEXNOW_KEY = "habermat2026indexnow8f4a2c9e1b7d"
+
+
+class _TimeoutTransport(xmlrpc.client.Transport):
+    """XML-RPC çağrılarının (Ping-O-Matic vb.) asılı kalmasını önleyen zaman aşımlı taşıyıcı."""
+
+    def __init__(self, timeout: float = 8.0, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._timeout = timeout
+
+    def make_connection(self, host: Any) -> Any:
+        conn = super().make_connection(host)
+        conn.timeout = self._timeout
+        return conn
 
 
 class WordPressPublisher:
@@ -220,7 +238,8 @@ class WordPressPublisher:
         rpc_url = f"{self.base_url}/xmlrpc.php"
         server = xmlrpc.client.ServerProxy(rpc_url)
 
-        # 1. Kapak görselini yükle
+        # 1. Kapak görselini yükle ve SEO meta verilerini hazırla
+        media_meta = self._build_seo_media_metadata(package, category)
         with open(featured_image_path, "rb") as f:
             img_bits = xmlrpc.client.Binary(f.read())
 
@@ -236,6 +255,25 @@ class WordPressPublisher:
         }
         media_res = server.wp.uploadFile(1, self.username, self.password, media_struct)
         attachment_id = media_res.get("id") or media_res.get("attachment_id")
+
+        if attachment_id:
+            try:
+                server.wp.editPost(
+                    1,
+                    self.username,
+                    self.password,
+                    int(attachment_id),
+                    {
+                        "post_title": media_meta["title"],
+                        "post_excerpt": media_meta["caption"],
+                        "post_content": media_meta["description"],
+                        "custom_fields": [
+                            {"key": "_wp_attachment_image_alt", "value": media_meta["alt_text"]},
+                        ],
+                    },
+                )
+            except Exception:
+                pass
 
         # 2. Kategorinin var olduğundan emin ol
         try:
@@ -272,10 +310,79 @@ class WordPressPublisher:
 
         post_id = server.wp.newPost(1, self.username, self.password, content_struct)
         self._maybe_populate_job_posting_box(post_id, package, category)
+        canonical_link = self._resolve_canonical_post_url(post_id, package.get("slug", ""))
         return {
             "post_id": post_id,
-            "link": f"{self.base_url}/?p={post_id}",
+            "link": canonical_link,
             "featured_media_id": attachment_id,
+        }
+
+    def _resolve_canonical_post_url(self, post_id: Any, slug: str = "") -> str:
+        """Yayınlanan yazının tam kalıcı bağlantısını (permalink) çözümler."""
+        try:
+            resp = self.session.get(f"{self.api_base}/posts/{post_id}", timeout=10)
+            if resp.status_code == 200:
+                link = (resp.json().get("link") or "").strip()
+                if link:
+                    return link
+        except Exception:
+            pass
+        if slug:
+            return f"{self.base_url}/{slug.strip('/')}/"
+        return f"{self.base_url}/?p={post_id}"
+
+    @staticmethod
+    def _clean_plain_text(value: str) -> str:
+        """HTML etiketlerini ve fazla boşlukları temizleyerek saf metin döndürür."""
+        if not value:
+            return ""
+        no_tags = re.sub(r"<[^>]+>", " ", str(value))
+        unescaped = html.unescape(no_tags)
+        return re.sub(r"\s+", " ", unescaped).strip()
+
+    @staticmethod
+    def _truncate_at_word(text: str, max_len: int) -> str:
+        if len(text) <= max_len:
+            return text
+        cut = text[:max_len].rsplit(" ", 1)[0].strip(" ,;:-–—")
+        return cut if len(cut) >= max_len // 2 else text[:max_len].strip()
+
+    def _build_seo_media_metadata(self, package: Dict[str, Any], category: dict) -> Dict[str, str]:
+        """
+        Google Keşfet (Discover) ve Görsel SEO için doğal, spam içermeyen
+        kapak görseli alt_text, caption, title ve description alanlarını üretir.
+        """
+        seo_title = self._clean_plain_text(package.get("seo_title") or "")
+        cat_name = self._clean_plain_text(category.get("name") or "Sosyal Destek ve Ekonomi")
+        spot = self._clean_plain_text(package.get("spot") or "")
+        meta_desc = self._clean_plain_text(package.get("meta_description") or "")
+
+        explicit_alt = self._clean_plain_text(package.get("image_alt") or "")
+        if explicit_alt:
+            alt_text = self._truncate_at_word(explicit_alt, 125)
+        elif seo_title:
+            if cat_name and cat_name.lower() not in seo_title.lower():
+                raw_alt = f"{seo_title} — {cat_name} başvuru ve ödeme detayları"
+            else:
+                raw_alt = f"{seo_title} — Güncel başvuru ve resmi destek rehberi"
+            alt_text = self._truncate_at_word(raw_alt, 125)
+        else:
+            alt_text = f"{cat_name} güncel başvuru ve destek haberi"
+
+        # Caption: Fotoğraf altı doğal haber özeti (başlığın mekanik tekrarı yerine gazetecilik spotu)
+        caption_source = meta_desc or spot or seo_title
+        if spot:
+            first_sent = re.split(r"(?<=[.!?])\s+", spot)[0].strip()
+            if 40 <= len(first_sent) <= 190:
+                caption_source = first_sent
+        caption = self._truncate_at_word(caption_source, 190)
+
+        description = self._truncate_at_word(spot or meta_desc or caption, 320)
+        return {
+            "title": seo_title or alt_text,
+            "alt_text": alt_text,
+            "caption": caption,
+            "description": description,
         }
 
     def get_or_create_category(self, name: str, slug: str) -> Optional[int]:
@@ -336,7 +443,14 @@ class WordPressPublisher:
                 continue
         return tag_ids
 
-    def upload_media(self, file_path: Path, alt_text: str = "", title: str = "") -> Dict[str, Any]:
+    def upload_media(
+        self,
+        file_path: Path,
+        alt_text: str = "",
+        title: str = "",
+        caption: str = "",
+        description: str = "",
+    ) -> Dict[str, Any]:
         ext = file_path.suffix.lower()
         if ext == ".mp4":
             mime_type = "video/mp4"
@@ -348,6 +462,11 @@ class WordPressPublisher:
 
         with open(file_path, "rb") as f:
             file_bytes = f.read()
+
+        clean_title = self._clean_plain_text(title)
+        clean_alt = self._clean_plain_text(alt_text) or clean_title
+        clean_caption = self._clean_plain_text(caption) or clean_alt
+        clean_desc = self._clean_plain_text(description) or clean_caption
 
         headers = self._ensure_session_or_auth().copy()
         headers.update(
@@ -366,20 +485,29 @@ class WordPressPublisher:
         media_data = resp.json()
         media_id = media_data["id"]
 
-        if mime_type.startswith("image/") and (alt_text or title):
+        if mime_type.startswith("image/") and (clean_alt or clean_title or clean_caption):
             try:
-                self.session.post(
+                meta_resp = self.session.post(
                     f"{self.api_base}/media/{media_id}",
-                    json={"alt_text": alt_text, "title": title, "caption": alt_text},
+                    json={
+                        "alt_text": clean_alt,
+                        "title": clean_title,
+                        "caption": clean_caption,
+                        "description": clean_desc,
+                    },
                     headers=self._ensure_session_or_auth(),
                     timeout=20,
                 )
-            except Exception:
-                pass
+                if meta_resp.status_code not in (200, 201):
+                    print(f"[UYARI] Görsel SEO meta güncellemesi HTTP {meta_resp.status_code} döndü.")
+            except Exception as exc:
+                print(f"[UYARI] Görsel SEO meta (alt_text/caption) yazılamadı: {exc}")
 
         return {
             "id": media_id,
             "source_url": media_data.get("source_url", ""),
+            "alt_text": clean_alt,
+            "caption": clean_caption,
         }
 
     def delete_media(self, media_id: int) -> None:
@@ -393,21 +521,164 @@ class WordPressPublisher:
         except Exception:
             pass
 
+    def notify_discover_and_search_engines(self, post_url: str, post_title: str = "") -> Dict[str, Any]:
+        """
+        Haber yayınlanır yayınlanmaz Googlebot-News / Google Keşfet ve arama motorlarına
+        anlık bildirim gönderir:
+        1) Google WebSub / PubSubHubbub (https://pubsubhubbub.appspot.com/) -> Ana RSS (/feed/) ve News Sitemap (/news-sitemap.xml)
+        2) IndexNow Anlık URL & Sitemap Bildirimi (api.indexnow.org)
+        3) Ping-O-Matic XML-RPC Extended Ping (rpc.pingomatic.com)
+        """
+        canonical_site = "https://www.habermat.com"
+        parsed_base = urllib.parse.urlparse(self.base_url)
+        if parsed_base.scheme and parsed_base.netloc and "habermat.com" not in parsed_base.netloc:
+            canonical_site = f"{parsed_base.scheme}://{parsed_base.netloc}".rstrip("/")
+
+        feed_urls = list(
+            dict.fromkeys(
+                [
+                    "https://www.habermat.com/feed/",
+                    "https://www.habermat.com/news-sitemap.xml",
+                    f"{canonical_site}/feed/",
+                    f"{canonical_site}/news-sitemap.xml",
+                ]
+            )
+        )
+
+        results: Dict[str, Any] = {
+            "websub": [],
+            "indexnow": None,
+            "pingomatic": None,
+        }
+
+        # 1. Google WebSub / PubSubHubbub Anlık Ping (Googlebot-News için #1 öncelik)
+        hub_endpoints = [
+            "https://pubsubhubbub.appspot.com/",
+            "https://pubsubhubbub.superfeedr.com/",
+        ]
+        for hub_url in hub_endpoints:
+            for topic_url in feed_urls:
+                try:
+                    resp = requests.post(
+                        hub_url,
+                        data={"hub.mode": "publish", "hub.url": topic_url},
+                        headers={
+                            "Content-Type": "application/x-www-form-urlencoded",
+                            "User-Agent": "Habermat-Discover-Publisher/2.0",
+                        },
+                        timeout=10,
+                    )
+                    ok = resp.status_code in (200, 202, 204)
+                    results["websub"].append(
+                        {
+                            "hub": hub_url,
+                            "topic": topic_url,
+                            "status": resp.status_code,
+                            "ok": ok,
+                        }
+                    )
+                except Exception as exc:
+                    results["websub"].append(
+                        {
+                            "hub": hub_url,
+                            "topic": topic_url,
+                            "status": 0,
+                            "ok": False,
+                            "error": str(exc),
+                        }
+                    )
+
+        google_hub_ok = any(
+            item["ok"] and "appspot.com" in item["hub"] for item in results["websub"]
+        )
+        print(
+            f"       -> [WebSub / Google Keşfet Ping] pubsubhubbub.appspot.com "
+            f"({'BAŞARILI - HTTP 204' if google_hub_ok else 'UYARI'}): "
+            f"RSS + News Sitemap bildirildi."
+        )
+
+        # 2. IndexNow Anlık URL Bildirimi
+        clean_post_url = (post_url or "").strip()
+        if clean_post_url.startswith("http"):
+            parsed_post = urllib.parse.urlparse(clean_post_url)
+            host = parsed_post.hostname or "www.habermat.com"
+            scheme = parsed_post.scheme or "https"
+            indexnow_key = os.environ.get("HABERMAT_INDEXNOW_KEY", DEFAULT_INDEXNOW_KEY).strip() or DEFAULT_INDEXNOW_KEY
+            indexnow_payload = {
+                "host": host,
+                "key": indexnow_key,
+                "keyLocation": f"{scheme}://{host}/{indexnow_key}.txt",
+                "urlList": list(
+                    dict.fromkeys(
+                        [
+                            clean_post_url,
+                            f"{scheme}://{host}/news-sitemap.xml",
+                            f"{scheme}://{host}/feed/",
+                        ]
+                    )
+                ),
+            }
+            try:
+                in_resp = requests.post(
+                    "https://api.indexnow.org/indexnow",
+                    json=indexnow_payload,
+                    headers={
+                        "Content-Type": "application/json; charset=utf-8",
+                        "User-Agent": "Habermat-Discover-Publisher/2.0",
+                    },
+                    timeout=10,
+                )
+                in_ok = in_resp.status_code in (200, 202)
+                results["indexnow"] = {"status": in_resp.status_code, "ok": in_ok}
+                print(
+                    f"       -> [IndexNow Anlık Ping] api.indexnow.org -> HTTP {in_resp.status_code} "
+                    f"({'Kabul Edildi' if in_ok else 'Yanıt Alındı'})"
+                )
+            except Exception as exc:
+                results["indexnow"] = {"status": 0, "ok": False, "error": str(exc)}
+                print(f"       -> [IndexNow Uyarısı] {exc}")
+
+        # 3. Ping-O-Matic XML-RPC Extended Ping
+        blog_title = "Haber Mat"
+        home_link = f"{canonical_site}/"
+        rss_link = f"{canonical_site}/feed/"
+        target_link = clean_post_url or home_link
+        try:
+            rpc_ping = xmlrpc.client.ServerProxy(
+                "http://rpc.pingomatic.com/",
+                transport=_TimeoutTransport(timeout=8.0),
+            )
+            ping_res = rpc_ping.weblogUpdates.extendedPing(blog_title, home_link, target_link, rss_link)
+            flerror = bool(ping_res.get("flerror")) if isinstance(ping_res, dict) else False
+            msg = ping_res.get("message", "") if isinstance(ping_res, dict) else str(ping_res)
+            results["pingomatic"] = {"ok": not flerror, "message": msg}
+            print(f"       -> [Ping-O-Matic] {'BAŞARILI' if not flerror else 'UYARI'}: {msg[:80]}")
+        except Exception as exc:
+            results["pingomatic"] = {"ok": False, "error": str(exc)}
+            print(f"       -> [Ping-O-Matic Uyarısı] {exc}")
+
+        return results
+
     def publish_article(
         self,
         package: Dict[str, Any],
         category: dict,
         featured_image_path: Path,
+        auto_ping: bool = True,
     ) -> Dict[str, Any]:
         if not self.is_configured():
             raise RuntimeError("WordPress kullanıcı adı ve şifresi eksik!")
+
+        media_meta = self._build_seo_media_metadata(package, category)
 
         # Önce REST API (Cookie Nonce / Basic Auth) ile dene, olmazsa otomatik XML-RPC ile yayınla
         try:
             media_info = self.upload_media(
                 featured_image_path,
-                alt_text=package["seo_title"],
-                title=package["seo_title"],
+                alt_text=media_meta["alt_text"],
+                title=media_meta["title"],
+                caption=media_meta["caption"],
+                description=media_meta["description"],
             )
             featured_media_id = media_info["id"]
             cat_id = self.get_or_create_category(category["name"], category["wp_slug"])
@@ -435,11 +706,18 @@ class WordPressPublisher:
             resp.raise_for_status()
             post_data = resp.json()
             post_id = post_data.get("id")
+            post_link = post_data.get("link", f"{self.base_url}/{package['slug']}/")
             self._maybe_populate_job_posting_box(post_id, package, category)
+            ping_results = (
+                self.notify_discover_and_search_engines(post_link, package.get("seo_title", ""))
+                if auto_ping
+                else {}
+            )
             return {
                 "post_id": post_id,
-                "link": post_data.get("link", f"{self.base_url}/{package['slug']}"),
+                "link": post_link,
                 "featured_media_id": featured_media_id,
+                "ping_results": ping_results,
             }
         except Exception as rest_err:
             import time
@@ -447,7 +725,13 @@ class WordPressPublisher:
             for attempt in range(3):
                 try:
                     print(f"[BİLGİ] REST API yerine doğrudan WordPress XML-RPC ile yayınlanıyor (Deneme {attempt+1}/3, {rest_err})...")
-                    return self._publish_via_xmlrpc(package, category, featured_image_path)
+                    xml_res = self._publish_via_xmlrpc(package, category, featured_image_path)
+                    if auto_ping:
+                        xml_res["ping_results"] = self.notify_discover_and_search_engines(
+                            xml_res.get("link", ""),
+                            package.get("seo_title", ""),
+                        )
+                    return xml_res
                 except Exception as xml_err:
                     last_err = xml_err
                     print(f"[UYARI] WordPress XML-RPC geçici hata ({attempt+1}/3): {xml_err}")

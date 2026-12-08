@@ -83,11 +83,17 @@ def main() -> None:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     load_dotenv()
 
-    parser = argparse.ArgumentParser(description="Habermat.com Saatlik WordPress SEO Haber Otomasyonu")
+    parser = argparse.ArgumentParser(description="Habermat.com Saatlik WordPress SEO & Google Keşfet Haber Otomasyonu")
     parser.add_argument("--category", type=str, default=None, help="Belirli bir kategori ID ile çalıştır (örn: emeklilik, toki_konut)")
     parser.add_argument("--dry-run", action="store_true", help="WordPress'e yüklemeden sadece kapak görseli ve makaleyi üret")
     parser.add_argument("--skip-wp", action="store_true", help="WordPress yayınlamasını atla")
+    parser.add_argument("--ping-only", type=str, default=None, help="Verilen haber URL'si için yalnızca WebSub/IndexNow/Ping-O-Matic bildirimi gönder")
     args = parser.parse_args()
+
+    if args.ping_only:
+        print(f"[KEŞFET ANLIK PİNG] {args.ping_only} için WebSub & IndexNow bildirimleri gönderiliyor...")
+        WordPressPublisher().notify_discover_and_search_engines(args.ping_only)
+        return
 
     now_tr = datetime.now(TR_TZ)
     print("============================================================")
@@ -159,10 +165,13 @@ def main() -> None:
     wp_post_url = ""
 
     if not args.skip_wp and wp_pub.is_configured():
-        print("[5/5] WordPress (habermat.com) üzerine haber yayınlanıyor...")
-        wp_res = wp_pub.publish_article(package, category, featured_img_path)
+        print("[5/5] WordPress (habermat.com) üzerine haber yayınlanıyor ve Google Keşfet pingleri tetikleniyor...")
+        wp_res = wp_pub.publish_article(package, category, featured_img_path, auto_ping=False)
         wp_post_url = wp_res.get("link", "")
         print(f"       -> WordPress Yayınlandı: {wp_post_url}")
+        if wp_post_url:
+            print("[5.1/5] Anında Google Keşfet (WebSub / PubSubHubbub), IndexNow ve Ping-O-Matic bildirimi gönderiliyor...")
+            wp_pub.notify_discover_and_search_engines(wp_post_url, package.get("seo_title", ""))
 
     # Geçmişe kaydet (Aynı haber tekrar yazılmasın ve kaynak linki saklansın)
     save_to_history(

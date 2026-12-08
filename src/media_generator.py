@@ -1,9 +1,7 @@
 """
-Habermat.com - Gerçek Fotoğraflı Kapak Görseli (1200x675) ve Çoklu Slaytlı Reels Video (1080x1920) Motoru
-- Kapak Görseli: Google/Türk haber kaynaklarından alınan gerçek fotoğraf + üzerinde Manşet ve HABERMAT.COM logosu
-- Reels Videosu: Haberle alakalı ve çağrışım yapan en az 3-4 gerçek dikey fotoğraf slaytı
-- Seslendirme: Doğal insan hızında (+0%) erkek haber spikeri (en-US-AndrewMultilingualNeural / BrianMultilingualNeural)
-- Altyazı: Spikerin kelime okuma hızına (WordBoundary milisaniye zamanlamasına) birebir duyarlı senkronize altyazı
+Habermat.com - Google Keşfet Uyumlu Gerçek Fotoğraflı Kapak Görseli (1200x675 WebP) ve Reels Video (1080x1920) Motoru
+- Kapak Görseli: %100 yazısız, logosuz, yüksek netlikli ve doğal renk dengeli 1200x675 (16:9) gerçek haber fotoğrafı
+- Reels Videosu: Haberle alakalı gerçek dikey fotoğraf slaytı + senkronize altyazı + erkek haber spikeri
 """
 
 import asyncio
@@ -17,7 +15,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import edge_tts
-from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont
+from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont, ImageOps, ImageStat
 
 # iddaaliyiz.tv'de (motion_reels.py) kullanılan %100 Doğal Erkek Spiker Sesleri
 PRIMARY_TR_VOICE = os.environ.get("TTS_VOICE", "en-US-BrianMultilingualNeural")
@@ -104,6 +102,59 @@ def _fit_and_crop_photo(
     return fallback
 
 
+def _prepare_discover_cover_image(
+    photo_path: Optional[Path],
+    target_w: int = 1200,
+    target_h: int = 675,
+) -> Image.Image:
+    """
+    Google Keşfet (Discover) için 1200x675 (16:9) kapak fotoğrafını hazırlar:
+    - EXIF yönlendirmesini düzeltir, insan yüzlerini/bina cephelerini üstten kesmemek için
+      dikey kırpmada üst-üçte-bir (%36) foto-muhabirlik odaklaması uygular.
+    - Aşırı doygunluk veya çift kontrast patlaması yapmadan doğal renk dengesini korur.
+    - Kaynak çözünürlüğe göre uyarlamalı UnsharpMask ile 1200x675 WebP netliğini maksimize eder.
+    """
+    if photo_path and photo_path.exists():
+        try:
+            raw_img = ImageOps.exif_transpose(Image.open(photo_path))
+            src = raw_img.convert("RGB")
+            sw, sh = src.size
+            scale = max(target_w / max(sw, 1), target_h / max(sh, 1))
+            nw, nh = max(target_w, int(round(sw * scale))), max(target_h, int(round(sh * scale)))
+            resized = src.resize((nw, nh), Image.Resampling.LANCZOS)
+
+            left = max(0, (nw - target_w) // 2)
+            # Dikey kırpma gerekiyorsa üst %36 odak noktası ile baş/cephe kesilmesini önle
+            top = max(0, int(round((nh - target_h) * 0.36)))
+            cropped = resized.crop((left, top, left + target_w, top + target_h))
+
+            # Doğal ışık ve renk dengesi (aşırı kontrast/saturasyon patlamasını önle)
+            lum_stat = ImageStat.Stat(cropped.convert("L"))
+            lum_mean = lum_stat.mean[0]
+            lum_std = lum_stat.stddev[0]
+
+            if lum_mean < 92.0:
+                cropped = ImageEnhance.Brightness(cropped).enhance(1.06)
+            elif lum_mean > 195.0:
+                cropped = ImageEnhance.Brightness(cropped).enhance(0.97)
+
+            contrast_factor = 1.04 if lum_std < 44.0 else 1.015
+            cropped = ImageEnhance.Contrast(cropped).enhance(contrast_factor)
+            cropped = ImageEnhance.Color(cropped).enhance(1.02)
+
+            # Kaynak büyütüldüyse (650-1199px -> 1200px) mikro detay keskinleştirme,>=1200px ise hafif netlik
+            if sw < target_w:
+                cropped = cropped.filter(ImageFilter.UnsharpMask(radius=1.35, percent=118, threshold=3))
+            else:
+                cropped = cropped.filter(ImageFilter.UnsharpMask(radius=1.0, percent=92, threshold=3))
+
+            return cropped
+        except Exception as exc:
+            print(f"[UYARI] Keşfet kapak fotoğrafı işlenemedi ({photo_path}): {exc}")
+
+    return Image.new("RGB", (target_w, target_h), COLOR_NAVY_DARK)
+
+
 def generate_wp_featured_image(
     package: Dict[str, Any],
     category: dict,
@@ -113,22 +164,18 @@ def generate_wp_featured_image(
     """
     Google Keşfet (Discover) Kuralı #1 Uyumlu Kapak Görseli (1200x675 WebP/JPEG):
     - Kesinlikle üstüne başlık metni, çerçeve, karartma gradyanı veya HABERMAT.COM şeridi/logosu BASILMAZ.
-    - Tamamen yazısız, gerçek ve net haber fotoğrafı (belediye hizmet binası, yardım kolisi dağıtımı,
-      İŞKUR/PTT gerçek fotoğrafı) 1200x675 (16:9) boyutunda ve doğal netlikte kaydedilir.
+    - Tamamen yazısız, gerçek ve yüksek çözünürlüklü haber fotoğrafı 1200x675 (16:9) boyutunda,
+      doğal renk dengesi ve UnsharpMask keskinliği korunarak kaydedilir.
     """
     width, height = 1200, 675
     cover_photo = real_photos[0] if real_photos else None
-    img = _fit_and_crop_photo(cover_photo, width, height, zoom=1.0).convert("RGB")
-
-    # Doğal haber fotoğrafı netliği (yazı, logo veya çerçeve olmadan)
-    img = ImageEnhance.Contrast(img).enhance(1.03)
-    img = ImageEnhance.Sharpness(img).enhance(1.08)
+    img = _prepare_discover_cover_image(cover_photo, width, height)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     if output_path.suffix.lower() == ".webp":
-        img.save(output_path, format="WEBP", quality=88, method=6)
+        img.save(output_path, format="WEBP", quality=90, method=6)
     else:
-        img.save(output_path, format="JPEG", quality=88, optimize=True)
+        img.save(output_path, format="JPEG", quality=90, optimize=True, subsampling=0)
     return output_path
 
 
